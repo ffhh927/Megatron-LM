@@ -120,7 +120,7 @@ class MultiLatentAttention(Attention):
                 f"Unsupported RoPE type: {self.config.rope_type}, supported types are "
                 "'rope' and 'yarn'"
             )
-
+        # print(submodules.core_attention)
         self.core_attention = build_module(
             submodules.core_attention,
             config=self.config,

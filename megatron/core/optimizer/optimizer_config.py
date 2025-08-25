@@ -11,13 +11,21 @@ from ..utils import is_te_min_version
 @dataclass
 class OptimizerConfig:
     """Configuration for optimizer."""
-
+    accumulate_allreduce_grads_in_fp8: bool = False
     ##############
     # General
     ##############
     optimizer: str = 'adam'
     """Optimizer to use (one of Adam or SGD)."""
 
+        # Adam8bit-specific
+    optim_bits: int = 8
+    """Specifies the number of bits to use for optimizer states. Defaults to 8."""
+
+    min_8bit_size: int = 4096
+    """Minimum tensor size for quantization. Tensors smaller than this will not be quantized."""
+
+    
     lr: Optional[float] = None
     """Initial learning rate. Depending on decay style and initial warmup, the learning rate at each
        iteration would be different.
@@ -182,13 +190,9 @@ class OptimizerConfig:
         # different for different training precision settings. FP8 cases require different
         # handling while FP8 delayed scaling is an exception because the Adam optimizer in
         # TransformerEngine supports it in the kernel computation.
-        # This is also the flag to determine the usage of param.grad or param.decoupled_grad
         self.use_precision_aware_optimizer_no_fp8_or_ds_fp8 = (
             self.use_precision_aware_optimizer
-            and (
-                self.main_params_dtype != torch.float32
-                or (self.fp8_recipe is None or self.fp8_recipe == "delayed")
-            )
+            and (self.fp8_recipe is None or self.fp8_recipe == "delayed")
         )
 
         if self.use_precision_aware_optimizer:

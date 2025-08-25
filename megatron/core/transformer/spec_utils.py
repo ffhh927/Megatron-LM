@@ -92,15 +92,50 @@ def build_module(spec_or_module: Union[ModuleSpec, type], *args, **kwargs):
     # spec.
     if hasattr(spec_or_module, "submodules") and spec_or_module.submodules is not None:
         kwargs["submodules"] = spec_or_module.submodules
-
+    
     try:
-        return module(
-            *args, **spec_or_module.params if hasattr(spec_or_module, "params") else {}, **kwargs
-        )
+        # # print(kwargs)
+        # # 在调用 module() 之前添加过滤逻辑
+        all_kwargs = {
+            **(spec_or_module.params if hasattr(spec_or_module, "params") else {}),
+            **kwargs
+        }
+
+        if isinstance(module, type):
+            import inspect
+            valid_params = set()
+            
+            # 检查 __new__ 方法的参数
+            try:
+                new_params = inspect.signature(module.__new__).parameters
+                valid_params.update(k for k, v in new_params.items() 
+                                if v.kind not in (v.VAR_POSITIONAL, v.VAR_KEYWORD))
+            except:
+                pass
+            
+            # 检查 __init__ 方法的参数
+            try:
+                init_params = inspect.signature(module.__init__).parameters
+                valid_params.update(k for k, v in init_params.items() 
+                                if v.kind not in (v.VAR_POSITIONAL, v.VAR_KEYWORD))
+            except:
+                pass
+            
+            # 保留所有有效参数
+            filtered_kwargs = {k: v for k, v in all_kwargs.items() 
+                            if k in valid_params or not valid_params}
+        else:
+            filtered_kwargs = all_kwargs
+
+        return module(*args, **filtered_kwargs)
+        
+        # return module(
+        #     *args, **spec_or_module.params if hasattr(spec_or_module, "params") else {}, **kwargs
+        # )
     except Exception as e:
         # improve the error message since we hide the module name in the line above
         import sys
-
+        # print("--------------------------------")
         raise type(e)(f"{str(e)} when instantiating {module.__name__}").with_traceback(
             sys.exc_info()[2]
         )

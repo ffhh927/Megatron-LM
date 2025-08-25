@@ -1,8 +1,8 @@
 # Copyright (c) 2023, NVIDIA CORPORATION. All rights reserved.
 
-from dataclasses import dataclass
+from dataclasses import dataclass,field
 from typing import Callable, ContextManager, Optional
-
+from typing import TYPE_CHECKING, List, Union
 import torch
 
 
@@ -62,7 +62,17 @@ class ModelParallelConfig:
     """NOTE: Deprecated from MCore v0.10. This flag is ignored.
       Its functionality is replaced by expert_tensor_parallel_size.
     """
-
+    
+    rotary_base: int=10000
+    
+    activation_quantization_type: str="fp16"
+    """Compress activation tensor ​​for backward
+       Quantization type
+    """
+    activation_quantization_args: Optional[Union[str, dict]] = field(default_factory=dict)
+    """Compress activation tensor ​for backward
+       Quantization args
+    """
     ###################
     # Initialization
     ###################

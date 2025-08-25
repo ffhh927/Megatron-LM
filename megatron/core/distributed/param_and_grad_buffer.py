@@ -11,7 +11,7 @@ from typing import Dict, List, Optional
 
 import torch
 from torch.distributed import _coalescing_manager
-
+import bitsandbytes.functional as B_F
 from megatron.core.rerun_state_machine import get_rerun_state_machine
 
 from ..fp8_utils import is_float8tensor, is_mxfp8tensor, modify_underlying_storage
@@ -25,14 +25,11 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
-try:
-    if is_torch_min_version("1.13.0"):
-        dist_all_gather_func = torch.distributed.all_gather_into_tensor
-        dist_reduce_scatter_func = torch.distributed.reduce_scatter_tensor
-    else:
-        dist_all_gather_func = torch.distributed._all_gather_base
-        dist_reduce_scatter_func = torch.distributed._reduce_scatter_base
-except:
+
+if is_torch_min_version("1.13.0"):
+    dist_all_gather_func = torch.distributed.all_gather_into_tensor
+    dist_reduce_scatter_func = torch.distributed.reduce_scatter_tensor
+else:
     dist_all_gather_func = torch.distributed._all_gather_base
     dist_reduce_scatter_func = torch.distributed._reduce_scatter_base
 
@@ -44,6 +41,7 @@ class BufferType(Enum):
 
     PARAM = 1
     GRAD = 2
+    ABSMAX = 3
 
 
 def shard_buffer(buffer: torch.Tensor, data_parallel_world_size: int):
@@ -83,6 +81,7 @@ class _ParamAndGradBucket:
         numel_unpadded: int,
         gradient_scaling_factor: float,
         bucket_id: int,
+        absmax = None,
     ):
         self.params_list = params
         self.params = set(params)
@@ -90,6 +89,7 @@ class _ParamAndGradBucket:
         assert len(self.params_list) == len(self.params)
         self.param_data = param_data
         self.grad_data = grad_data
+        self.absmax = absmax
         # The distributed optimizer needs to keep track of this bucket's offset
         # within the full grad_buffer.
         self.offset = offset
@@ -101,6 +101,9 @@ class _ParamAndGradBucket:
         for param in params:
             self.param_to_index[param] = (offset, offset + param.numel())
             offset += param.numel()
+            if absmax is not None:
+                self.blocksize = param.main_grad.quant_state.blocksize
+                self.code = param.main_grad.quant_state.code
 
 
 class _ParamAndGradBucketGroup:
@@ -299,7 +302,7 @@ class _ParamAndGradBucketGroup:
         """
         assert (
             self.grad_reduce_handle is None
-        ), "Should not have multiple communication calls outstanding at once"
+        ), 'Should not have multiple communication calls outstanding at once'
 
         if self.ddp_config.check_for_nan_in_grad or self.ddp_config.check_for_large_grads:
             self.check_grads(
@@ -374,14 +377,237 @@ class _ParamAndGradBucketGroup:
             self.ddp_config.use_distributed_optimizer
             and self.ddp_config.num_distributed_optimizer_instances > 1
         ):
+
             assert self.inter_distributed_optimizer_instance_group is not None
             # Create a new coalescing manager for the inter-instance all-reduce.
-            with (
-                stream_context,
-                _coalescing_manager(
-                    self.inter_distributed_optimizer_instance_group, async_ops=async_op
-                ) as cm,
-            ):
+            with stream_context, _coalescing_manager(
+                self.inter_distributed_optimizer_instance_group, async_ops=async_op
+            ) as cm:
+                for bucket in self.buckets:
+                    local_data_view = shard_buffer(
+                        bucket.grad_data, self.intra_distributed_optimizer_instance_size
+                    )[self.intra_distributed_optimizer_instance_rank]
+
+                    torch.distributed.all_reduce(
+                        local_data_view,
+                        op=reduce_op,
+                        group=self.inter_distributed_optimizer_instance_group,
+                        async_op=async_op,
+                    )
+
+        if async_op:
+            self.grad_reduce_handle = cm
+        else:
+            # When using `_coalescing_manager`, even if a synchronous op (async_op=False) is used,
+            # `cm` is not None, which is different from when `_coalescing_manager` is not used in
+            # which case the torch.distributed._reduce_scatter_base() will return None. In order to
+            # maintain consistency with prior code, we need to manually set communication handle to
+            # None.
+            self.grad_reduce_handle = None
+    
+    def a2a_ag(self, inp, quant_state, group = None):
+        world_size = torch.distributed.get_world_size(group)
+        out = torch.empty_like(inp)
+        if inp.numel() % world_size != 0 or (inp.numel() // world_size) % quant_state.blocksize != 0:
+            fp_grad = torch.empty_like(inp, dtype=torch.bfloat16)
+            B_F.dequantize_blockwise(inp, quant_state, out=fp_grad , blocksize=quant_state.blocksize)
+                       
+            torch.distributed.all_reduce(
+                fp_grad,
+                group=group,
+                async_op=False, # false
+            )
+            
+            B_F.quantize_blockwise(fp_grad, code=quant_state.code, absmax=quant_state.absmax, out=out, blocksize=quant_state.blocksize)
+            return out.view(inp.shape)
+
+        assert ((inp.numel() % world_size == 0) and (inp.numel() // world_size) % quant_state.blocksize == 0), 'input size mod blocksize must be 0'
+        # inp_shape = inp.shape
+
+        
+        absmax = quant_state.absmax
+        
+        out_absmax = torch.empty_like(absmax)
+        # print(out, inp, group)
+        
+        torch.distributed.all_to_all_single(out, inp, group = group)
+        torch.distributed.all_to_all_single(out_absmax, absmax, group = group)
+
+        out = out.view(-1)
+        out_absmax = out_absmax.view(-1)
+
+        ag_in = out.view([world_size,out.shape[0]//world_size])
+        ag_absmax = out_absmax.view([world_size,out_absmax.shape[0]//world_size])
+        
+        # print(ag_in.shape)
+
+        ag_in_fp32 = []
+        for i in range(world_size):
+            row1 = ag_in[i]        # 获取 tensor1 的第 i 行，形状为 (1000,)
+            row2 = ag_absmax[i]     # 获取 tensor2 的第 i 行，形状为 (1,)
+            result_row = torch.empty_like(row1, dtype=torch.bfloat16)
+            B_F.dequantize_blockwise(row1, absmax=row2, out=result_row , blocksize=quant_state.blocksize)
+            # print(result_row)
+            ag_in_fp32.append(result_row)
+            
+            absmax_numel = row2.numel()
+        ag_in_fp32= torch.stack(ag_in_fp32, dim=0).view([world_size,out.shape[0]//world_size]).sum(0) 
+        
+        absmax_local = torch.zeros(absmax_numel, dtype=torch.float32, device=ag_in_fp32.device)
+        ag_local = torch.zeros(ag_in_fp32.numel(), dtype=torch.uint8, device=ag_in_fp32.device)
+        B_F.quantize_blockwise(ag_in_fp32, code=quant_state.code, absmax=absmax_local, out=ag_local, blocksize=quant_state.blocksize)
+
+        # print(out.shape, ag_local.shape, quant_state.absmax.shape, absmax_local.shape)
+        
+        torch.distributed._all_gather_base(out, ag_local,group = group)
+        communication_handle = torch.distributed._all_gather_base(quant_state.absmax, absmax_local, group = group)
+        # print("测试", out, meta.scale_inv)
+        # quant_state.absmax.copy_(out_absmax)
+        
+        return out.view(inp.shape), communication_handle
+    
+    def safe_dequantize_blockwise(self, bucket, out, max_elements=2**30):
+        total = bucket.grad_data.numel()
+        if total <= max_elements:
+            B_F.dequantize_blockwise(bucket.grad_data, absmax=bucket.absmax, out=out, blocksize=bucket.blocksize)
+        else:
+            for start in range(0, total, max_elements):
+                end = min(start + max_elements, total)
+                B_F.dequantize_blockwise(
+                    bucket.grad_data[start:end],
+                    absmax=bucket.absmax[start // bucket.blocksize : (end + bucket.blocksize - 1) // bucket.blocksize],
+                    out=out[start:end],
+                    blocksize=bucket.blocksize,
+                )
+
+
+    def safe_quantize_blockwise(self, bucket, out, max_elements=2**30):
+        total = out.numel()
+        if total <= max_elements:
+            B_F.quantize_blockwise(out, code=bucket.code, absmax=bucket.absmax, out=bucket.grad_data, blocksize=bucket.blocksize)
+        else:
+            for start in range(0, total, max_elements):
+                end = min(start + max_elements, total)
+                B_F.quantize_blockwise(
+                    out[start:end],
+                    code=bucket.code,
+                    absmax=bucket.absmax[start // bucket.blocksize : (end + bucket.blocksize - 1) // bucket.blocksize],
+                    out=bucket.grad_data[start:end],
+                    blocksize=bucket.blocksize,
+                )
+    
+    def start_grad8bit_sync(self):
+        """
+        Initiates grad sync (all-reduce or reduce-scatter) communication operations
+        for all buckets in the bucket group.
+
+        When ddp_config.overlap_grad_reduce is set to True, dispatches an asynchronous
+        communication call. When ddp_config.overlap_grad_reduce is set to False, makes
+        synchronous call.
+        """
+        assert (
+            self.grad_reduce_handle is None
+        ), 'Should not have multiple communication calls outstanding at once'
+
+        # if self.ddp_config.check_for_nan_in_grad or self.ddp_config.check_for_large_grads:
+        #     self.check_grads(
+        #         check_for_nan_or_inf=self.ddp_config.check_for_nan_in_grad,
+        #         check_for_large=self.ddp_config.check_for_large_grads,
+        #     )
+
+        # gradient_scaling_factor already takes into account whether we are computing
+        # an average or sum in the data-parallel collective.
+        # for bucket in self.buckets:
+        #     if bucket.gradient_scaling_factor != 1.0:
+        #         bucket.grad_data *= bucket.gradient_scaling_factor
+
+        # Decide reduce_op.
+        reduce_op = torch.distributed.ReduceOp.SUM
+        if self.ddp_config.average_in_collective:
+            reduce_op = torch.distributed.ReduceOp.AVG
+
+        # We use the following stream synchronization for the gradient reduction
+        # within and across DistOpt instances.
+
+        # Compute Stream: -------------Gradient compute-------------------
+        # Comm. Stream:   ------(wait for NCCL)-----(wait for NCCL)-------
+        # NCCL Stream:          -------RS------     -------AR------
+
+        # Use async communications only when overlap_grad_reduce is True.
+        async_op = (
+            self.ddp_config.overlap_grad_reduce
+            and self.ddp_config.num_distributed_optimizer_instances == 1
+        )
+        if (
+            self.ddp_config.num_distributed_optimizer_instances > 1
+            and self.ddp_config.overlap_grad_reduce
+        ):
+            # Assign a communication stream if we have multiple DistOpt instances and we
+            # need to overlap communication.
+            stream_context = torch.cuda.stream(self.communication_stream)
+
+            # The RS/AR communication stream needs to wait for the default stream
+            # to complete its gradient computation before launching the next
+            # gradient reduction collective.
+            self.communication_stream.wait_stream(torch.cuda.default_stream())
+        else:
+            stream_context = nullcontext()
+
+        if self.ddp_config.use_distributed_optimizer:
+            communication_group = self.intra_distributed_optimizer_instance_group
+        else:
+            communication_group = self.data_parallel_group
+
+        # Coalesce communication kernels across buckets in the bucket group.
+        # with stream_context, _coalescing_manager(communication_group, async_ops=async_op) as cm:
+        for bucket in self.buckets:
+            if self.ddp_config.use_distributed_optimizer:
+                local_data_view = shard_buffer(
+                    bucket.grad_data, self.intra_distributed_optimizer_instance_size
+                )[self.intra_distributed_optimizer_instance_rank]
+                dist_reduce_scatter_func(
+                    local_data_view,
+                    bucket.grad_data,
+                    op=reduce_op,
+                    group=communication_group,
+                    async_op=async_op,
+                )
+            else:
+                if bucket.gradient_scaling_factor != 1.0:
+                    
+                    fp_grad = torch.empty_like(bucket.grad_data, dtype=torch.bfloat16)
+                    # print(bucket.grad_data.dtype, bucket.grad_data.shape, bucket.absmax.dtype, bucket.absmax.shape, fp_grad.dtype, fp_grad.shape, bucket.blocksize)
+                    # B_F.dequantize_blockwise(bucket.grad_data, absmax=bucket.absmax, out=fp_grad , blocksize=bucket.blocksize)
+                    self.safe_dequantize_blockwise(bucket, fp_grad)
+                    # fp_grad= B_F.dequantize_blockwise(self.grad_data.value, self.grad_data.quant_state, blocksize=self.grad_data.quant_state.block_size)
+                    fp_grad *= bucket.gradient_scaling_factor
+                    
+                    # B_F.quantize_blockwise(fp_grad, code=bucket.code, absmax=bucket.absmax, out=bucket.grad_data, blocksize=bucket.blocksize)
+                    self.safe_quantize_blockwise(bucket, fp_grad)
+                    quant_state = B_F.QuantState(code=bucket.code, blocksize=bucket.blocksize, absmax=bucket.absmax, dtype=torch.bfloat16)
+                    main_grad, com = self.a2a_ag(
+                        bucket.grad_data,  # 访问底层uint8数据
+                        quant_state,
+                        group=communication_group,
+                    )
+                    bucket.grad_data.copy_(main_grad)
+                    # bucket.grad_data *= bucket.gradient_scaling_factor
+
+                    # torch.distributed.all_reduce(
+                    #     bucket.grad_data, op=reduce_op, group=communication_group, async_op=async_op
+                    # )
+
+        # With multiple DistOpt instances, we need to all-reduce across instances.
+        if (
+            self.ddp_config.use_distributed_optimizer
+            and self.ddp_config.num_distributed_optimizer_instances > 1
+        ):
+
+            assert self.inter_distributed_optimizer_instance_group is not None
+            # Create a new coalescing manager for the inter-instance all-reduce.
+            with stream_context, _coalescing_manager(
+                self.inter_distributed_optimizer_instance_group, async_ops=async_op
+            ) as cm:
                 for bucket in self.buckets:
                     local_data_view = shard_buffer(
                         bucket.grad_data, self.intra_distributed_optimizer_instance_size
@@ -416,7 +642,10 @@ class _ParamAndGradBucketGroup:
         self.param_gather_dispatched = False
         # If overlap_grad_reduce is False, start (and finish) synchronous communication call here.
         if not self.ddp_config.overlap_grad_reduce:
-            self.start_grad_sync()
+            if self.ddp_config.grad_reduce_in_fp8:
+                self.start_grad8bit_sync()
+            else:
+                self.start_grad_sync()
             return
         # When using multiple DistOpt instances, we don't need to sync here as we launch
         # communications on a separate communication stream.
@@ -424,8 +653,8 @@ class _ParamAndGradBucketGroup:
             torch.cuda.default_stream().wait_stream(self.communication_stream)
             return
         assert self.grad_reduce_handle is not None, (
-            f"Communication call has not been issued for this bucket "
-            f"({len(self.params_with_grad)}/{len(self.params)} params have grad available)"
+            f'Communication call has not been issued for this bucket '
+            f'({len(self.params_with_grad)}/{len(self.params)} params have grad available)'
         )
         self.grad_reduce_handle.wait()
         self.grad_reduce_handle = None
@@ -440,14 +669,17 @@ class _ParamAndGradBucketGroup:
         """
         assert (
             self.ddp_config.overlap_grad_reduce
-        ), "register_grad_ready() should only be called when overlap_grad_reduce is True"
+        ), 'register_grad_ready() should only be called when overlap_grad_reduce is True'
         if self.is_last_microbatch:
-            assert param in self.param_to_bucket, "Param is not in the bucket group"
-            assert param not in self.params_with_grad, "Cannot set grad twice"
+            assert param in self.param_to_bucket, 'Param is not in the bucket group'
+            assert param not in self.params_with_grad, 'Cannot set grad twice'
             self.params_with_grad.add(param)
             # If all params in bucket group have grads available, issue communication call.
             if len(self.params_with_grad) == len(self.params):
-                self.start_grad_sync()
+                if self.ddp_config.grad_reduce_in_fp8:
+                    self.start_grad8bit_sync()
+                else:
+                    self.start_grad_sync()
 
 
 class _ParamAndGradBuffer:
@@ -508,7 +740,8 @@ class _ParamAndGradBuffer:
         self.buckets = []
         self.param_to_bucket = {}  # Param -> bucket mapping.
         self.param_index_map = {}  # Param -> location in buffer mapping (used in dist. optimizer).
-
+        self.blocksize = 256
+        
         def _pad(number_to_be_padded: int, divisor: int) -> int:
             return int(math.ceil(number_to_be_padded / divisor) * divisor)
 
@@ -547,7 +780,8 @@ class _ParamAndGradBuffer:
         # might need to be padded as well (if using the distributed optimizer).
         param_start_index = 0
         bucket_start_index = param_start_index
-        bucket_params = set()
+        # bucket_params = set()
+        bucket_params = []
         self.bucket_indices = []
         per_bucket_numel_unpadded = []
         bucket_id = 0
@@ -566,7 +800,8 @@ class _ParamAndGradBuffer:
             bucket_start_index = bucket_end_index
 
             # Prepare for next bucket.
-            bucket_params = set()
+            # bucket_params = set()
+            bucket_params = []
             bucket_id += 1
 
             # Return the potentially padded bucket_end_index.
@@ -597,9 +832,15 @@ class _ParamAndGradBuffer:
                 # previous bucket.
                 param_start_index = _update_bucket_metadata(param_start_index)
 
-            param_end_index = param_start_index + this_numel
+            # param_end_index = param_start_index + this_numel
+            block_padding = (self.blocksize - this_numel % self.blocksize) % self.blocksize
+            # if torch.distributed.get_rank() == 0:
+            #     print(this_numel, block_padding)
+            param_end_index = param_start_index + this_numel + block_padding
+            
             self.param_index_map[param] = (param_start_index, param_end_index, bucket_id)
-            bucket_params.add(param)
+            # bucket_params.add(param)
+            bucket_params.append(param)
 
             # If we have enough elements already or the current param is part of the shared
             # embedding layer and needs a separate bucket, form a new bucket.
@@ -617,6 +858,9 @@ class _ParamAndGradBuffer:
 
         # Next, create underlying storage for buffer (with numel elements that includes
         # padding as necessary).
+        if (bucket_end_index // self.blocksize) % self.data_parallel_world_size != 0:
+            bucket_end_index += self.blocksize * (self.data_parallel_world_size-(bucket_end_index // self.blocksize) % self.data_parallel_world_size)
+
         self.numel = bucket_end_index
         self.numel_unpadded = sum(per_bucket_numel_unpadded)
         assert self.numel_unpadded <= self.numel
@@ -657,7 +901,21 @@ class _ParamAndGradBuffer:
                     )
                 else:
                     self.param_data = self.shared_buffer
-                self.grad_data = self.shared_buffer
+                if self.ddp_config.grad_reduce_in_fp8:
+                    self.grad_data = torch.zeros(
+                        self.numel,
+                        dtype=torch.uint8,
+                        device=torch.cuda.current_device(),
+                        requires_grad=False,
+                    )
+                    self.absmaxs = torch.zeros(
+                        self.numel // self.blocksize,
+                        dtype=torch.float32,
+                        device=torch.cuda.current_device(),
+                        requires_grad=False,
+                    )
+                else:
+                    self.grad_data = self.shared_buffer
             else:
                 # Only re-map param tensors if using distributed optimizer.
                 if self.ddp_config.use_distributed_optimizer:
@@ -667,17 +925,41 @@ class _ParamAndGradBuffer:
                         device=torch.cuda.current_device(),
                         requires_grad=False,
                     )
-                self.grad_data = torch.zeros(
-                    self.numel,
-                    dtype=self.grad_dtype,
-                    device=torch.cuda.current_device(),
-                    requires_grad=False,
-                )
+                if self.ddp_config.grad_reduce_in_fp8:
+                    self.grad_data = torch.zeros(
+                        self.numel,
+                        dtype=torch.uint8,
+                        device=torch.cuda.current_device(),
+                        requires_grad=False,
+                    )
+                    self.absmaxs = torch.zeros(
+                        self.numel // self.blocksize,
+                        dtype=torch.float32,
+                        device=torch.cuda.current_device(),
+                        requires_grad=False,
+                    )
+                else:
+                    self.grad_data = torch.zeros(
+                        self.numel,
+                        dtype=self.grad_dtype,
+                        device=torch.cuda.current_device(),
+                        requires_grad=False,
+                    )
 
         # Finally, map param.data and param.main_grad fields to buffers.
         bucket_params = []
         bucket_start_index = 0
         cur_bucket_id = 0
+        
+        code = B_F.create_dynamic_map(signed=True)  # 创建动态量化映射表
+        blocksize = self.blocksize
+        class GradWrapper:
+            def __init__(self, value, quant_state):
+                self.value = value
+                self.quant_state = quant_state
+                self.quant_state.code = self.quant_state.code.to(value.device)
+
+        
         for param in params[::-1]:
             param_start_index, param_end_index, bucket_id = self.param_index_map[param]
             # For MXFP8 param: we only need to map weight gradients to the buffer.
@@ -697,9 +979,27 @@ class _ParamAndGradBuffer:
                         param.data.detach().copy_(old_param_data)
                         del old_param_data
 
-            param.main_grad = self._get(
-                param.data.shape, param_start_index, buffer_type=BufferType.GRAD
-            )
+            # param.main_grad = self._get(
+            #     param.data.shape, param_start_index, buffer_type=BufferType.GRAD
+            # )
+            if self.ddp_config.grad_reduce_in_fp8:
+                # self.wgrad_qtype = Dtypes.kfloat8_e4m3
+                grad_buffer = self._get(param.data.shape, param_start_index, buffer_type=BufferType.GRAD)
+                absmax = self._get(param.data.shape, param_start_index, buffer_type=BufferType.ABSMAX)
+
+                # _, quant_state= B_F.quantize_blockwise(torch.empty_like(grad_buffer, dtype=self.param_dtype).fill_(0),
+                #                                         code=code, 
+                #                                         blocksize=blocksize)
+                quant_state = B_F.QuantState(code=code, blocksize=blocksize, absmax=absmax, dtype=torch.bfloat16)
+
+                # quant_state = B_F.QuantState(code=code,blocksize=blocksize)
+                # t += 1
+                param.main_grad = GradWrapper(grad_buffer, quant_state)
+                
+            else:
+                param.main_grad = self._get(
+                    param.data.shape, param_start_index, buffer_type=BufferType.GRAD
+                )
             if bucket_id != cur_bucket_id:
                 bucket_end_index = _pad_end_of_bucket_if_needed(param_start_index)
                 self.buckets.append(
@@ -734,19 +1034,19 @@ class _ParamAndGradBuffer:
         # Log buckets for all PP stages.
         log_strs = []
         log_strs.append(
-            f"Number of buckets for gradient all-reduce / reduce-scatter: {len(self.buckets)}"
+            f'Number of buckets for gradient all-reduce / reduce-scatter: {len(self.buckets)}'
         )
         for index, bucket in enumerate(self.buckets):
             numel = 0
             for param in bucket.params:
                 numel += param.data.nelement()
             log_strs.append(
-                f"Params for bucket {index + 1} ({numel} elements, "
+                f"Params for bucket {index+1} ({numel} elements, "
                 f"{bucket.grad_data.nelement()} padded size):"
             )
             for param in bucket.params:
-                log_strs.append(f"\t{param_to_name[param]}")
-        log_on_each_pipeline_stage(logger, logging.INFO, "\n".join(log_strs))
+                log_strs.append(f'\t{param_to_name[param]}')
+        log_on_each_pipeline_stage(logger, logging.INFO, '\n'.join(log_strs))
 
     def scale_gradients(self, scaling_factor: float) -> None:
         """Scale the gradient data by `scaling_factor`."""
@@ -757,16 +1057,23 @@ class _ParamAndGradBuffer:
         Return a tensor with the input `shape` as a view into the 1-D data starting at
         `start_index`.
         """
-        end_index = start_index + shape.numel()
-        assert end_index <= self.numel, "Requested tensor is out of buffer range"
+        # end_index = start_index + shape.numel()
+        this_numel = shape.numel()
+        block_padding = (self.blocksize - this_numel % self.blocksize) % self.blocksize
+        end_index = start_index + this_numel + block_padding
+        assert end_index <= self.numel, 'Requested tensor is out of buffer range'
         if buffer_type == BufferType.PARAM:
             assert self.param_data is not None
             buffer_tensor = self.param_data[start_index:end_index]
+            buffer_tensor = buffer_tensor.view(shape)
         elif buffer_type == BufferType.GRAD:
             buffer_tensor = self.grad_data[start_index:end_index]
+            buffer_tensor = buffer_tensor.view(shape)
+        elif buffer_type == BufferType.ABSMAX:
+            buffer_tensor = self.absmaxs[start_index//self.blocksize:end_index//self.blocksize]
         else:
             raise Exception("Illegal buffer type provided to GradBuffer._get() function")
-        buffer_tensor = buffer_tensor.view(shape)
+        # buffer_tensor = buffer_tensor.view(shape)
         return buffer_tensor
 
     def _new_bucket(
@@ -797,6 +1104,12 @@ class _ParamAndGradBuffer:
         bucketed_grad_data = self._get(
             torch.Size([end_index - start_index]), start_index, buffer_type=BufferType.GRAD
         )
+        if self.ddp_config.grad_reduce_in_fp8:
+            bucketed_absmax_data = self._get(
+                torch.Size([end_index - start_index]), start_index, buffer_type=BufferType.ABSMAX
+            )
+        else:
+            bucketed_absmax_data = None
         bucket = _ParamAndGradBucket(
             params=bucket_params,
             param_data=bucketed_param_data,
@@ -805,6 +1118,7 @@ class _ParamAndGradBuffer:
             numel_unpadded=numel_unpadded,
             gradient_scaling_factor=self.gradient_scaling_factor,
             bucket_id=bucket_id,
+            absmax=bucketed_absmax_data,
         )
         for bucket_param in bucket_params:
             assert bucket_param not in self.param_to_bucket

@@ -3,7 +3,7 @@
 import logging
 from contextlib import contextmanager
 from typing import Optional
-
+import bitsandbytes.functional as B_F
 import torch
 
 from .. import parallel_state
@@ -482,7 +482,14 @@ class DistributedDataParallel(_BaseDataParallel):
                 )
 
         return hook
+    
+    def add_to_8bit(self, main_grad_value, main_grad_quant_state, grad_data):
+        main_grad_value_bf16 = torch.empty_like(main_grad_value, dtype=torch.bfloat16)
+        B_F.dequantize_blockwise(main_grad_value, main_grad_quant_state, out=main_grad_value_bf16, blocksize=main_grad_quant_state.blocksize)
+        main_grad_value_bf16.add_(grad_data) 
+        B_F.quantize_blockwise(main_grad_value_bf16, code=main_grad_quant_state.code, absmax=main_grad_quant_state.absmax, out=main_grad_value, blocksize=main_grad_quant_state.blocksize)
 
+    
     def _make_backward_post_hook(self, param: torch.nn.Parameter):
         """
         Creates a backward post-hook to dispatch an all-reduce / reduce-scatter when
@@ -503,7 +510,11 @@ class DistributedDataParallel(_BaseDataParallel):
                 if param.grad is not None and (
                     not param.grad_added_to_main_grad or getattr(param, 'zero_out_wgrad', False)
                 ):
-                    param.main_grad.add_(param.grad.data)
+                    if self.ddp_config.grad_reduce_in_fp8:
+                        self.add_to_8bit(param.main_grad.value, param.main_grad.quant_state, param.grad.data)                    
+                    else:
+                        param.main_grad.add_(param.grad.data) 
+                    # param.main_grad.add_(param.grad.data)
                 param.grad = None
 
                 if self.ddp_config.overlap_grad_reduce:

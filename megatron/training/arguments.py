@@ -30,7 +30,6 @@ from megatron.core.transformer.heterogeneous.heterogeneous_config import (
 )
 from megatron.core.utils import (
     get_torch_version,
-    is_te_min_version,
     is_torch_min_version,
 )
 from megatron.training.activations import squared_relu
@@ -620,11 +619,6 @@ def validate_args(args, defaults={}):
         assert os.environ.get('CUDA_DEVICE_MAX_CONNECTIONS') != "1", \
             'FSDP always requires CUDA_DEVICE_MAX_CONNECTIONS value large than one'
 
-        if args.fp8_param_gather and is_te_min_version("2.0.0"):
-            args.fp8_param_gather = False
-            warnings.warn('FSDP2 FP8 param gather is not supported yet in TE 2.0, will fallback to bf16' \
-                          'all_gather instead, turning off fp8_param_gather')
-
     if args.overlap_param_gather_with_optimizer_step:
         assert args.use_distributed_optimizer, \
             '--overlap-param-gather-with-optimizer-step only supported with distributed optimizer'
@@ -688,7 +682,7 @@ def validate_args(args, defaults={}):
 
         if args.grad_reduce_in_bf16:
             args.accumulate_allreduce_grads_in_fp32 = False
-        elif not args.accumulate_allreduce_grads_in_fp32 and args.main_grads_dtype == torch.float32:
+        elif not args.accumulate_allreduce_grads_in_fp32 and args.main_grads_dtype == torch.float32 and not args.accumulate_allreduce_grads_in_fp8:
             args.accumulate_allreduce_grads_in_fp32 = True
             if args.rank == 0:
                 print('accumulate and all-reduce gradients in fp32 for '
@@ -1115,7 +1109,30 @@ def _print_args(title, args):
 def _check_arg_is_not_none(args, arg):
     assert getattr(args, arg) is not None, '{} argument is None'.format(arg)
 
-
+def convert_args_to_dict(value:str):
+    def parse_kv_pairs(s: str) -> dict:
+        d = {}
+        for part in s.strip().split(','):
+            if not part: continue  # 跳过空部分
+            k, v = part.split('=', 1)
+            v = v.strip(' \t\n\r"\'')  # 去除所有空白和引号
+            
+            # 类型推断
+            if v.lower() in ('true', 'false'):
+                d[k] = v.lower() == 'true'
+            elif v.isdigit():
+                d[k] = int(v)
+            elif re.match(r'^[+-]?\d+\.\d+$', v):
+                d[k] = float(v)
+            else:
+                d[k] = v
+        return d
+    if isinstance(value, str):
+        try:
+            return json.loads(value)  # 先尝试解析为JSON
+        except json.JSONDecodeError:
+            return parse_kv_pairs(value)  # 失败则按key=value解析
+        
 def core_transformer_config_from_args(args, config_class=None):
 
     # Config class.
@@ -1228,6 +1245,16 @@ def _add_transformer_engine_args(parser):
                             'Required for CUDA graphs support.')
     group.add_argument('--inference-rng-tracker', action='store_true', default=False,
                        help='Use a random number generator configured for inference.')
+    group.add_argument('--rotary-base', type=int, default=10000,
+                       help='Which Transformer implementation to use.',
+                       dest='rotary_base')
+    group.add_argument('--activation-quantization-type', type=str,default="fp16",
+                       help='Quantizer.Compress activation tensor ​​for backward.',
+                       dest='activation_quantization_type')
+    #这个暂时不加choices
+    group.add_argument('--activation_quantization_args', type=convert_args_to_dict,default={},
+                       help='Quantizer args.Compress activation tensor ​​for backward.',
+                       dest='activation_quantization_args')
     return parser
 
 def _add_inference_args(parser):
@@ -1406,8 +1433,8 @@ def _add_network_size_args(parser):
     group.add_argument('--use-rotary-position-embeddings', action='store_true',
                        help='Use rotary positional embeddings or not. '
                        'Deprecated: use --position-embedding-type')
-    group.add_argument('--rotary-base', type=int, default=10000,
-                       help='Base to use for rotary positional embeddings, default 10000')
+    # group.add_argument('--rotary-base', type=int, default=10000,
+    #                    help='Base to use for rotary positional embeddings, default 10000')
     group.add_argument('--rotary-percent', type=float, default=1.0,
                        help='Percent of rotary dimension to use, default 100%%')
     group.add_argument('--rotary-interleaved', action='store_true',
@@ -1919,7 +1946,7 @@ def _add_training_args(parser):
                        help='Enable bias only in the QKV linear layers',
                        dest='add_qkv_bias')
     group.add_argument('--optimizer', type=str, default='adam',
-                       choices=['adam', 'sgd'],
+                       choices=['adam', 'sgd', 'adam8bit', 'adamW4bit'],
                        help='Optimizer function')
     group.add_argument('--optimizer-cpu-offload', action='store_true',
                        help='Offload optimizer state to CPU')
@@ -2214,6 +2241,9 @@ def _add_mixed_precision_args(parser):
                        help='Run model in bfloat16 mode.')
     group.add_argument('--grad-reduce-in-bf16', action='store_true',
                        help='Reduce gradients in bfloat16.')
+    group.add_argument('--accumulate-allreduce-grads-in-fp8',
+                       action='store_true',
+                       help='Gradient accumulation and all-reduce in fp8.')
     group.add_argument('--loss-scale', type=float, default=None,
                        help='Static loss scaling, positive power of 2 '
                        'values can improve fp16 convergence. If None, dynamic'

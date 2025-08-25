@@ -16,7 +16,7 @@ from .. import parallel_state
 from ..transformer.moe.moe_utils import get_updated_expert_bias
 from ..transformer.transformer_config import TransformerConfig
 from ..utils import get_attr_wrapped_model, get_model_config
-
+import bitsandbytes.functional as B_F
 
 def _get_main_grad_attr(param: torch.nn.Parameter, use_custom_fsdp: bool = False):
     if use_custom_fsdp:
@@ -252,7 +252,8 @@ def _allreduce_non_tensor_model_parallel_grads(
                     grad_attr = _get_main_grad_attr(param, ddp_config.use_custom_fsdp)
                     grad = getattr(param, grad_attr)
                     grad = _unshard_if_dtensor(grad)
-                    grads_sum.append(grad.data)
+                    if hasattr(grad, 'data'):
+                        grads_sum.append(grad.data)
 
     # Loop grads and perform correct all-reduce
     for params, grads, all_reduce_op in zip(

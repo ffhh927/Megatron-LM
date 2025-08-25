@@ -23,7 +23,8 @@ except ImportError:
         # pylint: disable-next=line-too-long.
         # See https://github.com/NVIDIA/apex/blob/7b73b12361068a10b0f44844534613f252a5ea75/apex/optimizers/fused_adam.py#L16.
         from torch.optim import AdamW as Adam, SGD
-
+from bitsandbytes.optim import Adam8bit
+from lpmm.optim import AdamW as AdamW4bit
 from megatron.core import mpu
 from megatron.core.optimizer.cpu_offloading.hybrid_optimizer import HybridDeviceOptimizer
 
@@ -381,6 +382,27 @@ def _get_megatron_optimizer_based_on_param_groups(
                 lr=config.lr,
                 weight_decay=config.weight_decay,
                 momentum=config.sgd_momentum,
+            )
+            init_state_fn = None
+        elif config.optimizer == 'adam8bit':
+            optimizer = Adam8bit(
+                param_groups,
+                lr=config.lr,
+                weight_decay=config.weight_decay,
+                betas=(config.adam_beta1, config.adam_beta2),
+                eps=config.adam_eps,
+                optim_bits=config.optim_bits,
+                min_8bit_size=config.min_8bit_size,
+            )
+            init_state_fn = None
+        elif config.optimizer == 'adamW4bit':
+            optimizer = AdamW4bit(
+                param_groups,
+                lr=config.lr,
+                weight_decay=config.weight_decay,
+                betas=(config.adam_beta1, config.adam_beta2),
+                eps=config.adam_eps,
+                # qconfig='./lpmm_config.yaml'
             )
             init_state_fn = None
         else:

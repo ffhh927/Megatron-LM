@@ -4,6 +4,7 @@
 # repo: https://github.com/pytorch/pytorch
 
 import os
+import copy
 import warnings
 from functools import partial
 from typing import Any, Callable, List, Optional, Tuple
@@ -721,6 +722,135 @@ def linear_with_grad_accumulation_and_async_allreduce(
 
 linear_with_grad_accumulation_and_async_allreduce.warned = False
 
+from ..quantizer import activation_quantize,activation_dequantize
+
+#存量化后的a，不offload
+class OffloadReload(torch.autograd.Function):
+    cpu_storage = None
+    s = None
+    gpu_storage = None
+    pos = 0
+    record = True
+    nbytes = 0
+    @staticmethod
+    def forward(ctx,x,hidden_state,act_quant_type,act_auant_args):
+        ctx.device = hidden_state.device
+        
+        # if OffloadReload.gpu_storage is None:
+        #     # OffloadReload.cpu_storage=torch.UntypedStorage(8192*11008*3).pin_memory(ctx.device)
+        #     OffloadReload.gpu_storage = torch.UntypedStorage(8192*11008*3,device = ctx.device)
+        
+        required_nbytes = hidden_state.numel() * hidden_state.element_size()
+        if OffloadReload.gpu_storage is None or OffloadReload.gpu_storage.nbytes() < required_nbytes:
+            OffloadReload.gpu_storage = torch.UntypedStorage(required_nbytes, device=ctx.device)
+
+       
+        ctx.input_shape = hidden_state.shape
+
+        with torch.no_grad():
+            q_input,q_argument,q_type=activation_quantize(hidden_state.data.half(),quan_type=act_quant_type,config=act_auant_args)
+            nbytes = q_input[0].nbytes
+            # q_input, q_bit, q_scale, q_min = op_quantize(hidden_state.data.half(), 4, 1)
+            # nbytes = q_input.nbytes
+        
+
+
+        # ctx.q_bit, ctx.q_scale, ctx.q_min =  q_bit, q_scale, q_min
+        ctx.q_argument,ctx.q_type=q_argument,q_type
+        ctx.hidden_state = hidden_state
+        ctx.q_input = q_input
+        hidden_state.data = torch.as_tensor(OffloadReload.gpu_storage[:hidden_state.nbytes],dtype = hidden_state.dtype,device =ctx.device ).view(hidden_state.shape)
+        # hidden_state.data.fill_(0)
+        return x
+    def backward(ctx,grad):
+
+        with torch.no_grad():
+            # q_inputs = [ctx.q_input, ctx.q_bit, ctx.q_scale, ctx.q_min]
+            # ret = op_dequantize(q_inputs, ctx.input_shape).to(ctx.hidden_state.dtype)
+            ret=activation_dequantize(ctx.q_input,ctx.q_argument,ctx.q_type,dtype=ctx.hidden_state.dtype)
+        
+        # ret = torch.as_tensor(OffloadReload.gpu_storage[:ctx.hidden_state.nbytes],dtype = ctx.hidden_state.dtype,device =ctx.device ).view(ctx.hidden_state.shape)
+        ctx.hidden_state.data.copy_(ret) 
+
+        return grad,None,None,None
+
+class CustomLN_Pre(torch.autograd.Function):
+    
+    @staticmethod
+    def forward(ctx,input_,ln_fun,share_list,act_quant_type,act_auant_args):
+        ctx.share_list = share_list
+        
+
+        with torch.no_grad():
+            out = ln_fun(input_)
+
+            # q_input, q_bit, q_scale, q_m1in = op_quantize(input_.data.half(), bit, 1)
+            q_input,q_argument,q_type=activation_quantize(input_.data.half(),quan_type=act_quant_type,config=act_auant_args)
+          
+        out = out.detach()
+        out.requires_grad = True
+
+        # q_inputs = q_input, q_bit, q_scale, q_min
+        q_inputs = q_input,q_argument,q_type
+        share_list[0] = q_inputs
+        
+        return out
+
+    def backward(ctx,grad):
+        
+        torch.autograd.backward(ctx.share_list[2], grad_tensors=grad)
+        out_grad = ctx.share_list[1].grad
+        ctx.share_list[0] = None
+        ctx.share_list[1] = None
+        ctx.share_list[2] = None
+        return out_grad,None,None,None,None
+
+class CustomLN_Post(torch.autograd.Function):
+    
+    @staticmethod
+    def forward(ctx,output, hidden_state,ln_fun,share_list):
+        # try:
+        ctx.share_list = share_list
+        ctx.ln_fun = ln_fun 
+        ctx.device = hidden_state.device
+        
+        if OffloadReload.gpu_storage is None:
+            OffloadReload.gpu_storage = torch.UntypedStorage(8192*8192*4*3,device = ctx.device)
+
+        ctx.input_shape = hidden_state.shape
+        
+
+
+        ctx.hidden_state = hidden_state
+        
+        
+        hidden_state.data = torch.as_tensor(OffloadReload.gpu_storage[:hidden_state.nbytes],dtype = hidden_state.dtype,device =ctx.device ).view(hidden_state.shape)
+        
+
+
+        return output
+        # #获取所有异常
+        # except Exception as e:
+        #     pring("=============================")
+        #     print("hidden_state",hidden_state)
+        #     #抛出异常
+        #     raise e
+    def backward(ctx,grad):
+        
+        with torch.no_grad():
+            q_input,q_argument,q_type=ctx.share_list[0]
+            ret=activation_dequantize(q_input,q_argument,q_type,dtype=ctx.hidden_state.dtype)
+            # q_inputs = ctx.share_list[0]
+            # ret = op_dequantize(q_inputs, ctx.input_shape).to(ctx.hidden_state.dtype)
+        
+        ret.requires_grad = True
+        ret.retain_grad()
+        ctx.share_list[1] = ret
+        with torch.enable_grad():
+            ctx.share_list[2] = ctx.ln_fun(ret)
+        ctx.hidden_state.data.copy_(ctx.share_list[2])
+
+        return grad,None,None,None
 
 class ColumnParallelLinear(torch.nn.Module):
     """Linear layer with column parallelism.
@@ -790,9 +920,10 @@ class ColumnParallelLinear(torch.nn.Module):
         tp_comm_buffer_name: str = None,  # Not used
         disable_grad_reduce: bool = False,
         tp_group: Optional[torch.distributed.ProcessGroup] = None,
+        layer_idx = 0,
     ):
         super(ColumnParallelLinear, self).__init__()
-
+        self.layer_idx = layer_idx
         # Keep input parameters
         self.input_size = input_size
         self.output_size = output_size
@@ -806,6 +937,9 @@ class ColumnParallelLinear(torch.nn.Module):
         self.config = config
         self.disable_grad_reduce = disable_grad_reduce
         self.tp_group = tp_group
+        #activation_quantization
+        self.activation_quantization_type=config.activation_quantization_type
+        self.activation_quantization_args=config.activation_quantization_args
 
         self.tp_group = get_tensor_model_parallel_group_if_none(
             self.tp_group, is_expert=self.is_expert
@@ -926,6 +1060,7 @@ class ColumnParallelLinear(torch.nn.Module):
         input_: torch.Tensor,
         weight: Optional[torch.Tensor] = None,
         runtime_gather_output: Optional[bool] = None,
+        ln_fun= None
     ):
         """Forward of ColumnParallelLinear
 
@@ -942,6 +1077,14 @@ class ColumnParallelLinear(torch.nn.Module):
             - bias
 
         """
+        share_list = [None,None,None]
+        if ln_fun is not None:
+            # bit = 2 #if self.layer_idx<16 else 4
+            bit = 2 # if self.layer_idx<2 else 4
+            actargs=copy.deepcopy(self.activation_quantization_args)
+            actargs["idx"]=self.layer_idx
+            actargs["module"]="ColumnParallelLinear-CustomLN_Pre"
+            input_ = CustomLN_Pre.apply(input_,ln_fun,share_list,self.activation_quantization_type,actargs)
         if weight is None:
             if self.weight is None:
                 raise RuntimeError(
@@ -1011,7 +1154,10 @@ class ColumnParallelLinear(torch.nn.Module):
             ),
             tp_group=self.tp_group,
         )
-
+        if ln_fun is None:
+            output_parallel= OffloadReload.apply(output_parallel,input_parallel,self.activation_quantization_type,self.activation_quantization_args)
+        else:
+            output_parallel = CustomLN_Post.apply(output_parallel,input_parallel,ln_fun,share_list)
         gather_output = self.gather_output
         # Use the runtime gather output if it's set explicitly.
         if runtime_gather_output is not None:
@@ -1046,7 +1192,77 @@ class ColumnParallelLinear(torch.nn.Module):
             f"{type(self).__name__}(in_features={self.input_size}, "
             f"out_features={self.output_size}, bias={use_bias}, TP={tp})"
         )
+        
+class CustomACT_Pre(torch.autograd.Function):
+    
+    @staticmethod
+    def forward(ctx,input_,act_fun,share_list,act_quant_type,act_auant_args):
+        ctx.share_list = share_list
 
+        with torch.no_grad():
+            out = act_fun(input_)
+
+            # q_input, q_bit, q_scale, q_min = op_quantize(input_.data.half(), bit, 1)
+            q_input,q_argument,q_type=activation_quantize(input_.data.half(),quan_type=act_quant_type,config=act_auant_args)
+          
+        out = out.detach()
+        out.requires_grad = True
+        # q_inputs = q_input, q_bit, q_scale, q_min
+        q_inputs =  q_input,q_argument,q_type
+        share_list[0] = q_inputs
+        share_list[3] = input_.shape
+        
+        return out
+
+    def backward(ctx,grad):
+        
+        # ctx.share_list[2].backward(grad)
+        torch.autograd.backward(ctx.share_list[2], grad_tensors=grad)
+        out_grad = ctx.share_list[1].grad
+        ctx.share_list[0] = None
+        ctx.share_list[1] = None
+        ctx.share_list[2] = None
+        ctx.share_list[3] = None
+        return out_grad,None,None,None,None
+
+class CustomACT_Post(torch.autograd.Function):
+    
+    @staticmethod
+    def forward(ctx,output, hidden_state,act_fun,share_list):
+        ctx.share_list = share_list
+        ctx.act_fun = act_fun 
+        ctx.device = hidden_state.device
+        
+        if OffloadReload.gpu_storage is None:
+            OffloadReload.gpu_storage = torch.UntypedStorage(8192*8192*4*3,device = ctx.device)
+       
+        ctx.input_shape = ctx.share_list[3]
+        
+
+       
+        ctx.hidden_state = hidden_state
+
+       
+        hidden_state.data = torch.as_tensor(OffloadReload.gpu_storage[:hidden_state.nbytes],dtype = hidden_state.dtype,device =ctx.device ).view(hidden_state.shape)
+    
+        
+        return output
+    def backward(ctx,grad):
+        
+        with torch.no_grad():
+            # q_inputs = ctx.share_list[0]
+            q_input,q_argument,q_type=ctx.share_list[0]
+            # ret = op_dequantize(q_inputs, ctx.input_shape).to(ctx.hidden_state.dtype)
+            ret=activation_dequantize(q_input,q_argument,q_type,dtype=ctx.hidden_state.dtype)
+
+        ret.requires_grad = True
+        ret.retain_grad()
+        ctx.share_list[1] = ret
+        with torch.enable_grad():
+            ctx.share_list[2] = ctx.act_fun(ret)
+        ctx.hidden_state.data.copy_(ctx.share_list[2])
+
+        return grad,None,None,None
 
 class RowParallelLinear(torch.nn.Module):
     """Linear layer with row parallelism.
@@ -1099,8 +1315,13 @@ class RowParallelLinear(torch.nn.Module):
         is_expert: bool = False,
         tp_comm_buffer_name: str = None,  # Not used
         tp_group: Optional[torch.distributed.ProcessGroup] = None,
+        layer_idx = 0,
     ):
         super(RowParallelLinear, self).__init__()
+        self.layer_idx = layer_idx
+        #activation_quantization
+        self.activation_quantization_type=config.activation_quantization_type
+        self.activation_quantization_args=config.activation_quantization_args
 
         # Keep input parameters
         self.input_size = input_size
@@ -1201,7 +1422,7 @@ class RowParallelLinear(torch.nn.Module):
             )
         )
 
-    def forward(self, input_):
+    def forward(self, input_, act_fun = None):
         """Forward of RowParallelLinear
 
         Args:
@@ -1211,7 +1432,17 @@ class RowParallelLinear(torch.nn.Module):
             - output
             - bias
         """
-
+        share_list = [None,None,None,None]
+        if act_fun is not None:
+            # input_ = act_fun(input_)
+            # bit = 2 #if self.layer_idx <16 else 4
+            bit = 2 #if self.layer_idx<2 else 4
+            # print(self.config)
+            actargs=copy.deepcopy(self.activation_quantization_args)
+            actargs["idx"]=self.layer_idx
+            # actargs["module"]="CustomACT_Pre"
+            actargs["module"]="RowParallelLinear-LN_ACT_RE"
+            input_ = CustomACT_Pre.apply(input_,act_fun,share_list,self.activation_quantization_type,actargs)
         # Set up backprop all-reduce.
         if self.input_is_parallel:
             input_parallel = input_
@@ -1245,7 +1476,13 @@ class RowParallelLinear(torch.nn.Module):
             tp_group=None,
             grad_output_buffer=None,
         )
-
+        if act_fun is None:
+            actargs=copy.deepcopy(self.activation_quantization_args)
+            actargs["idx"]=self.layer_idx
+            actargs["module"]="OffloadReload"
+            output_parallel= OffloadReload.apply(output_parallel,input_parallel,self.activation_quantization_type,actargs)
+        else:
+            output_parallel = CustomACT_Post.apply(output_parallel,input_parallel,act_fun,share_list)
         # All-reduce across all the partitions.
         if self.explicit_expert_comm:
             assert self.skip_bias_add

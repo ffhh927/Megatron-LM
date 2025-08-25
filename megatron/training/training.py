@@ -716,7 +716,7 @@ def pretrain(
         inprocess_call_wrapper: an optional instance of inprocess.CallWrapper,
             it is automatically injected when in-process restart is in use
     """
-
+    torch.cuda.memory._record_memory_history()
     if inprocess_call_wrapper is not None:
         iteration = inprocess_call_wrapper.iteration
         store = torch.distributed.PrefixStore(str(iteration), store)
@@ -896,7 +896,9 @@ def pretrain(
         print_rank_0('skipping training (--skip-train is on) ...')
 
         iteration = args.iteration
-
+    rank_id = torch.distributed.get_rank()
+    torch.cuda.memory._dump_snapshot("gpu.pickle"+str(rank_id))
+   
     if args.do_valid:
         prefix = f'iteration {iteration} on validation set'
         evaluate_and_print_results(
@@ -1100,6 +1102,7 @@ def get_model(model_provider_func, model_type=ModelType.encoder_or_decoder, wrap
                 if hasattr(args, f.name):
                     kwargs[f.name] = getattr(args, f.name)
             kwargs['grad_reduce_in_fp32'] = args.accumulate_allreduce_grads_in_fp32
+            kwargs['grad_reduce_in_fp8'] = args.accumulate_allreduce_grads_in_fp8
             kwargs['check_for_nan_in_grad'] = args.check_for_nan_in_loss_and_grad
             kwargs['check_for_large_grads'] = args.check_for_large_grads
             if args.ddp_num_buckets is not None:

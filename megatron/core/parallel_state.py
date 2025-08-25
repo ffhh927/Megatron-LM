@@ -327,7 +327,7 @@ def create_hierarchical_groups(
         4 level-3 sub-groups:
             [g0, g4, g8, g12], [g1, g5, g9, g13], [g2, g6, g10, g14], [g3, g7, g11, g15]
     """
-
+    create_gloo_process_groups=False
     if not HAVE_EINOPS:
         raise ImportError("einops is not installed. Please install it with `pip install einops`.")
 
@@ -648,7 +648,7 @@ def initialize_model_parallel(
     ranks 8 to 15 belong to the second box.
 
     """
-
+    create_gloo_process_groups=False
     # Deprecation warning for encoder pipeline parallelism
     if encoder_tensor_model_parallel_size != 0 or encoder_pipeline_model_parallel_size != 0:
         warnings.warn(
@@ -1422,6 +1422,7 @@ def get_data_parallel_group(with_context_parallel=False, partial_data_parallel=F
 
 def get_data_parallel_group_gloo(with_context_parallel=False, partial_data_parallel=False):
     """Get the Gloo data-parallel group the caller rank belongs to."""
+    return
     if with_context_parallel:
         if partial_data_parallel:
             assert (

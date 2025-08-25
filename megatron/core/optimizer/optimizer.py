@@ -144,7 +144,7 @@ class MegatronOptimizer(ABC):
         params = self.get_parameters()
         grads_for_norm = []
         for param in params:
-            if self.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8:
+            if self.config.use_precision_aware_optimizer:
                 grad = param.decoupled_grad if hasattr(param, "decoupled_grad") else None
             else:
                 grad = param.grad
@@ -208,10 +208,7 @@ class MegatronOptimizer(ABC):
 
         if params:
             clip_grad_by_total_norm_fp32(
-                params,
-                clip_grad,
-                grad_norm,
-                self.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8,
+                params, clip_grad, grad_norm, self.config.use_precision_aware_optimizer
             )
         return grad_norm
 
@@ -221,7 +218,7 @@ class MegatronOptimizer(ABC):
         return count_zeros_fp32(
             params,
             grad_stats_parallel_group=self.get_grad_stats_parallel_group(),
-            use_decoupled_grad=self.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8,
+            use_decoupled_grad=self.config.use_precision_aware_optimizer,
         )
 
     @abstractmethod
@@ -709,7 +706,25 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
         for model_group, main_group in zip(self.float16_groups, self.fp32_from_float16_groups):
             for model_param, main_param in zip(model_group, main_group):
                 if hasattr(model_param, 'main_grad'):
-                    main_param.grad = model_param.main_grad.float()
+                    # main_param.grad = model_param.main_grad.float()
+                    if self.config.accumulate_allreduce_grads_in_fp8:
+                        if model_param.main_grad.value.dtype is torch.uint8:
+                            import bitsandbytes.functional as B_F
+                            main_param.grad = torch.empty_like(model_param.main_grad.value, dtype=torch.float32)
+                            B_F.dequantize_blockwise(model_param.main_grad.value, model_param.main_grad.quant_state, out=main_param.grad , blocksize=model_param.main_grad.quant_state.blocksize)
+                            # main_param.grad = self._dequantize_e4m3(model_param.main_grad.value, model_param.main_grad.meta.scale_inv)
+                            model_param.main_grad.value.fill_(0)
+                        else:
+                            # print('测试')
+                            # print(model_param.main_grad.value.dtype)
+                            main_param.grad = model_param.main_grad.value.clone()
+                            model_param.main_grad.value = torch.empty_like(model_param.main_grad.value, dtype=torch.uint8)
+                            # print('测试1',model_param.main_grad.value.dtype)
+                        # main_param.grad = self._dequantize_e4m3(model_param.main_grad.value, model_param.main_grad.meta.scale_inv)
+                        # model_param.main_grad.value.fill_(0).to(torch.uint8)
+                        model_param.main_grad.quant_state.absmax.fill_(0)
+                    else:
+                        main_param.grad = model_param.main_grad.float()
                 else:
                     if model_param.grad is not None:
                         main_param.grad = model_param.grad.float()
@@ -1233,7 +1248,7 @@ class ChainedOptimizer(MegatronOptimizer):
             return count_zeros_fp32(
                 params,
                 grad_stats_parallel_group=self.get_grad_stats_parallel_group(),
-                use_decoupled_grad=self.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8,
+                use_decoupled_grad=self.config.use_precision_aware_optimizer,
             )
         else:
             num_zeros_in_grad = 0
@@ -1261,9 +1276,7 @@ class ChainedOptimizer(MegatronOptimizer):
                     optimizer.get_parameters(),
                     max_norm=optimizer.config.clip_grad,
                     total_norm=grad_norm,
-                    use_decoupled_grad=(
-                        optimizer.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8
-                    ),
+                    use_decoupled_grad=optimizer.config.use_precision_aware_optimizer,
                 )
 
         # Count the zeros in the grads.

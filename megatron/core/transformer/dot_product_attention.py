@@ -10,6 +10,7 @@ from torch import Tensor
 from megatron.core import parallel_state, tensor_parallel
 from megatron.core.fusions.fused_softmax import FusedScaleMaskSoftmax
 from megatron.core.packed_seq_params import PackedSeqParams
+import torch.distributed
 from megatron.core.process_groups_config import ModelCommProcessGroups
 from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.module import MegatronModule
@@ -60,8 +61,12 @@ class DotProductAttention(MegatronModule):
         self.layer_number = max(1, layer_number)
         self.attn_mask_type = attn_mask_type
         self.attention_type = attention_type  # unused for now
-
-        projection_size = self.config.kv_channels * self.config.num_attention_heads
+           
+        # projection_size = self.config.kv_channels * self.config.num_attention_heads
+        if hasattr(self.config, 'v_head_dim'):
+            projection_size = self.config.v_head_dim * self.config.num_attention_heads  # value 用 v_head_dim
+        else:
+            projection_size = self.config.kv_channels * self.config.num_attention_heads
 
         # Per attention head and per partition values.
         if model_comm_pgs is None:
@@ -105,6 +110,13 @@ class DotProductAttention(MegatronModule):
         self.attention_dropout = torch.nn.Dropout(
             self.config.attention_dropout if attention_dropout is None else attention_dropout
         )
+        print(f"Config: kv_channels={config.kv_channels}, heads={config.num_attention_heads}")
+        print(f"World size: {world_size}, Hidden/partition: {self.hidden_size_per_partition}")
+        print(f"Heads/partition: {self.num_attention_heads_per_partition}, Head size: {self.hidden_size_per_attention_head}")
+        
+        actual_world_size = torch.distributed.get_world_size(group=model_comm_pgs.tp)
+        assert world_size == actual_world_size, \
+            f"配置的并行度 {world_size} 不等于实际并行度 {actual_world_size}"
 
     def forward(
         self,
@@ -212,6 +224,11 @@ class DotProductAttention(MegatronModule):
 
         # [sq, b, np, hn] --> [sq, b, hp]
         new_context_shape = context.size()[:-2] + (self.hidden_size_per_partition,)
+
+        expected_numel = new_context_shape[0] * new_context_shape[1] * new_context_shape[2]
+        assert context.numel() == expected_numel, \
+            f"形状不匹配: 需要 {expected_numel} 元素, 实际 {context.numel()}。 " \
+            f"当前形状: {context.shape}, 目标形状: {new_context_shape}"
         context = context.view(*new_context_shape)
 
         return context
